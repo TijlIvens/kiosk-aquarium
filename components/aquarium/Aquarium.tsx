@@ -1,17 +1,39 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { createAquarium, draw, dropFood, layout, update } from "./engine";
+import {
+  createAquarium,
+  draw,
+  dropFood,
+  layout,
+  setTheme,
+  update,
+  type AquariumState,
+} from "./engine";
+import { useThemeChoice } from "./themeStore";
+import { resolveTheme } from "./themes";
 
 export function Aquarium({ night = false }: { night?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stateRef = useRef<AquariumState | null>(null);
+  // The choice is resolved inside effects: "auto" depends on today's date,
+  // which must not be read during (pre)rendering.
+  const themeChoice = useThemeChoice();
+  const themeRef = useRef(themeChoice);
+
+  // Switch theme in place, keeping the fish where they are.
+  useEffect(() => {
+    themeRef.current = themeChoice;
+    if (stateRef.current) setTheme(stateRef.current, resolveTheme(themeChoice));
+  }, [themeChoice]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
 
-    const state = createAquarium(night);
+    const state = createAquarium(night, resolveTheme(themeRef.current));
+    stateRef.current = state;
 
     const resize = () => {
       layout(state, window.innerWidth, window.innerHeight);
@@ -49,6 +71,7 @@ export function Aquarium({ night = false }: { night?: boolean }) {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
       canvas.removeEventListener("pointerdown", onPointerDown);
+      stateRef.current = null;
     };
   }, [night]);
 

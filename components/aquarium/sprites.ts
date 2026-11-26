@@ -36,6 +36,16 @@ export const PALETTE: Record<string, string> = {
   J: "#f9a8d4",
   X: "#a5b4fc",
   x: "#c7d2fe",
+  // Theme colours.
+  e: "#16a34a",
+  E: "#14532d",
+  A: "#fde047",
+  Y: "#eab308",
+  B: "#8b5a2b",
+  C: "#5b3a1e",
+  H: "#0ea5e9",
+  L: "#fde68a",
+  Z: "#86efac",
 };
 
 export type FishKind =

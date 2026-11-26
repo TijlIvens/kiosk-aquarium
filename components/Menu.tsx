@@ -3,6 +3,13 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import {
+  cycleThemeChoice,
+  setThemeChoice,
+  useAutoTheme,
+  useThemeChoice,
+} from "@/components/aquarium/themeStore";
+import { THEMES, THEME_IDS, type ThemeChoice } from "@/components/aquarium/themes";
 
 /** Height (px) of the strip at the bottom of the screen where a swipe-up can start. */
 const EDGE = 48;
@@ -25,6 +32,8 @@ type Gesture = {
 
 export function Menu() {
   const pathname = usePathname();
+  const themeChoice = useThemeChoice();
+  const autoTheme = useAutoTheme();
   const [open, setOpen] = useState(false);
   /** While a finger is dragging the sheet: how much of it is visible, 0..1. */
   const [drag, setDrag] = useState<number | null>(null);
@@ -43,6 +52,7 @@ export function Menu() {
       const el = e.target as HTMLElement | null;
       if (el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? "")) return;
       if (e.key === "m" || e.key === "M") setOpen((o) => !o);
+      else if (e.key === "t" || e.key === "T") cycleThemeChoice();
       else if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
@@ -150,6 +160,7 @@ export function Menu() {
             Aquarium
           </h2>
 
+          <h2 className="sr-only">Time of day</h2>
           <nav className="grid grid-cols-2 gap-2">
             {MODES.map(({ href, label }) => {
               const active = pathname === href;
@@ -159,18 +170,29 @@ export function Menu() {
                   href={href}
                   aria-current={active ? "page" : undefined}
                   onClick={() => setOpen(false)}
-                  className={
-                    "border-2 px-3 py-2 text-center transition-colors " +
-                    (active
-                      ? "border-[#7dd3fc] bg-[#7dd3fc] text-[#03091e]"
-                      : "border-[#7dd3fc]/40 hover:bg-white/5 focus-visible:bg-white/5")
-                  }
+                  className={optionClass(active)}
                 >
                   {label}
                 </Link>
               );
             })}
           </nav>
+
+          <h2 className="mt-5 mb-3 text-xs tracking-[0.2em] text-[#7dd3fc] uppercase">
+            Theme
+          </h2>
+
+          <div role="radiogroup" aria-label="Theme" className="grid grid-cols-3 gap-2">
+            <ThemeOption
+              choice="auto"
+              current={themeChoice}
+              className="col-span-3"
+              label={autoTheme ? `Auto · ${THEMES[autoTheme].label}` : "Auto"}
+            />
+            {THEME_IDS.map((id) => (
+              <ThemeOption key={id} choice={id} current={themeChoice} label={THEMES[id].label} />
+            ))}
+          </div>
 
           <ul className="mt-5 space-y-1.5 text-xs text-[#bfe6ff]/80">
             <li>
@@ -180,12 +202,46 @@ export function Menu() {
               <Key>M</Key> or swipe up from the bottom to open this menu
             </li>
             <li>
+              <Key>T</Key> switch theme
+            </li>
+            <li>
               <Key>Esc</Key> or swipe down to close it
             </li>
           </ul>
         </div>
       </div>
     </>
+  );
+}
+
+const optionClass = (active: boolean) =>
+  "border-2 px-2 py-2 text-center text-xs transition-colors " +
+  (active
+    ? "border-[#7dd3fc] bg-[#7dd3fc] text-[#03091e]"
+    : "border-[#7dd3fc]/40 hover:bg-white/5 focus-visible:bg-white/5");
+
+function ThemeOption({
+  choice,
+  current,
+  label,
+  className = "",
+}: {
+  choice: ThemeChoice;
+  current: ThemeChoice;
+  label: string;
+  className?: string;
+}) {
+  const active = choice === current;
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      onClick={() => setThemeChoice(choice)}
+      className={`${optionClass(active)} ${className}`}
+    >
+      {label}
+    </button>
   );
 }
 
