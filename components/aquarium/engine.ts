@@ -14,7 +14,14 @@ import {
   type FishKind,
   type Sprite,
 } from "./sprites";
-import { GHOST_FRAMES, THEMES, type ThemeDef, type ThemeId } from "./themes";
+import {
+  BEACH_BALL,
+  GHOST_FRAMES,
+  HEART_SPRITES,
+  THEMES,
+  type ThemeDef,
+  type ThemeId,
+} from "./themes";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -27,6 +34,8 @@ const SAND_LINE = "#f5e6d0";
 const SAND_SPECK = "#c9a77f";
 const GRASS_COLORS = ["#65a30d", "#4d7c0f", "#84cc16", "#3f6212"];
 const FOOD_COLORS = ["#b45309", "#d97706"];
+const NIGHT_TINT = [0x34, 0x42, 0x8a];
+const FIREWORK_COLORS = ["#fde047", "#f472b6", "#38bdf8", "#a3e635", "#f8fafc", "#fb923c"];
 const BAYER = [
   [0, 8, 2, 10],
   [12, 4, 14, 6],
@@ -35,6 +44,8 @@ const BAYER = [
 ];
 const TOP = 4;
 const MAX_FOOD = 40;
+/** How fast darkness follows its target, per second (a full day↔night fade takes ~4s). */
+const FADE_RATE = 0.25;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -57,6 +68,11 @@ type Bubble = { x: number; y: number; vy: number; phase: number; size: 1 | 2 };
 type Fish = {
   kind: FishKind;
   sprite: Sprite;
+  /** Day fish swim off to sleep when it gets dark; night fish come out then. */
+  shift: "day" | "night";
+  /** Darkness at which this fish swaps, so they come and go one by one. */
+  threshold: number;
+  status: "in" | "entering" | "leaving" | "out";
   x: number;
   y: number;
   vx: number;
@@ -122,29 +138,6 @@ type Jelly = {
   phase: number;
 };
 
-type Decor = {
-  sprite: Sprite;
-  /** Just the self-lit pixels, drawn on top at night. */
-  glow: Sprite | null;
-  x: number;
-  y: number;
-  frameTime: number;
-  phase: number;
-};
-type Flake = { x: number; y: number; vy: number; phase: number; size: 1 | 2 };
-type Ghost = { x: number; y: number; vx: number; phase: number };
-type Icicle = { x: number; len: number };
-
-type BuiltTheme = {
-  decor: { sprites: Sprite[]; glow: Sprite[] | null; count: number; frameTime: number }[];
-  hat: {
-    sprite: Sprite;
-    who: "all" | "largest";
-    anchor?: number;
-    headTop: Map<FishKind, number>;
-  } | null;
-};
-
 type Plankton = {
   x: number;
   y: number;
@@ -154,14 +147,51 @@ type Plankton = {
   flash: number;
 };
 
+type Decor = {
+  sprite: Sprite;
+  /** Just the self-lit pixels, drawn on top at night. */
+  glow: Sprite | null;
+  x: number;
+  y: number;
+  frameTime: number;
+  phase: number;
+  /** Bubble stream from this column, if any. */
+  bubbleX: number | null;
+  bubbleTimer: number;
+};
+
+type Flake = { x: number; y: number; vy: number; phase: number; size: 1 | 2; color: string };
+type Ghost = { x: number; y: number; vx: number; phase: number };
+type Icicle = { x: number; len: number };
+type Spark = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; color: string };
+type Heart = { x: number; y: number; vy: number; phase: number; big: boolean };
+
+type BuiltTheme = {
+  decor: {
+    sprites: Sprite[];
+    glow: Sprite[] | null;
+    count: number;
+    frameTime: number;
+    bubbles: number | null;
+  }[];
+  hat: {
+    sprite: Sprite;
+    who: "all" | "largest";
+    /** Per fish kind: where the hat goes on a right-facing fish. */
+    offset: Map<FishKind, { x: number; y: number }>;
+  } | null;
+};
+
 export type AquariumState = {
-  night: boolean;
   /** Logical (pixel-art) width and height. */
   W: number;
   H: number;
   /** Screen pixels per logical pixel. */
   scale: number;
   t: number;
+  /** 0 = day, 1 = night. Eases towards targetDarkness. */
+  darkness: number;
+  targetDarkness: number;
   sandTop: number;
   surface: number[];
   background: HTMLCanvasElement;
@@ -187,10 +217,16 @@ export type AquariumState = {
   /** X-ranges taken by the castle and rocks; theme decorations avoid them. */
   occupied: [number, number][];
   decor: Decor[];
-  snow: Flake[];
+  flakes: Flake[];
   ghosts: Ghost[];
   ghostSprite: Sprite;
   icicles: Icicle[];
+  sparks: Spark[];
+  fireworkTimer: number;
+  hearts: Heart[];
+  heartTimer: number;
+  heartSprites: Sprite[];
+  beachBall: { sprite: Sprite; x: number; vx: number; phase: number };
 };
 
 // ---------------------------------------------------------------------------
@@ -200,6 +236,7 @@ export type AquariumState = {
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 const flip = (d: Dir): Dir => (d === 1 ? -1 : 1);
+const pick = <T>(items: T[]): T => items[Math.floor(Math.random() * items.length)];
 
 function hexToRgb(hex: string): [number, number, number] {
   const n = parseInt(hex.slice(1), 16);
@@ -222,11 +259,14 @@ const jellyMaxY = (s: AquariumState) => Math.max(3, s.sandTop - s.jellySprite.h 
 const hermitHomeX = (s: AquariumState) =>
   s.castle.x + CASTLE_DOOR_X + 0.5 - s.hermit.sprite.w / 2;
 
+const wantsIn = (f: Fish, darkness: number) =>
+  f.shift === "day" ? darkness < f.threshold : darkness >= f.threshold;
+
 // ---------------------------------------------------------------------------
 // Creation
 // ---------------------------------------------------------------------------
 
-export function createAquarium(night = false, theme: ThemeId = "classic"): AquariumState {
+export function createAquarium(theme: ThemeId = "classic", darkness = 0): AquariumState {
   const fishSprites = Object.fromEntries(
     (Object.keys(FISH) as FishKind[]).map((kind) => {
       const def = FISH[kind];
@@ -235,11 +275,12 @@ export function createAquarium(night = false, theme: ThemeId = "classic"): Aquar
   ) as Record<FishKind, Sprite>;
 
   return {
-    night,
     W: 0,
     H: 0,
     scale: 1,
     t: 0,
+    darkness,
+    targetDarkness: darkness,
     sandTop: 0,
     surface: [],
     background: document.createElement("canvas"),
@@ -298,21 +339,30 @@ export function createAquarium(night = false, theme: ThemeId = "classic"): Aquar
     themeCache: new Map(),
     occupied: [],
     decor: [],
-    snow: [],
+    flakes: [],
     ghosts: [],
     ghostSprite: buildSprite(GHOST_FRAMES),
     icicles: [],
+    sparks: [],
+    fireworkTimer: 1,
+    hearts: [],
+    heartTimer: 1,
+    heartSprites: HEART_SPRITES.map((rows) => buildSprite([rows])),
+    beachBall: { sprite: buildSprite([BEACH_BALL]), x: 0, vx: 2, phase: 0 },
   };
 }
 
-function createFish(s: AquariumState, kind: FishKind): Fish {
+function createFish(s: AquariumState, kind: FishKind, shift: Fish["shift"]): Fish {
   const sprite = s.fishSprites[kind];
   const speed = FISH[kind].speed;
   const dir: Dir = Math.random() < 0.5 ? 1 : -1;
   const y = rand(TOP, Math.max(TOP, s.sandTop - sprite.h - 1));
-  return {
+  const fish: Fish = {
     kind,
     sprite,
+    shift,
+    threshold: rand(0.3, 0.7),
+    status: "in",
     x: rand(0, s.W - sprite.w),
     y,
     vx: dir * speed * 0.5,
@@ -327,6 +377,8 @@ function createFish(s: AquariumState, kind: FishKind): Fish {
     tailTimer: rand(0, 0.3),
     target: null,
   };
+  fish.status = wantsIn(fish, s.darkness) ? "in" : "out";
+  return fish;
 }
 
 function createJelly(s: AquariumState): Jelly {
@@ -349,16 +401,14 @@ function placeScenery(s: AquariumState) {
   const { W } = s;
   const sandTop = s.sandTop;
 
-  s.plankton = s.night
-    ? Array.from({ length: Math.round((W * sandTop) / 350) }, () => ({
-        x: rand(0, W),
-        y: rand(2, sandTop - 2),
-        vx: rand(-0.6, 0.6),
-        vy: rand(-0.4, 0.4),
-        phase: rand(0, Math.PI * 2),
-        flash: 0,
-      }))
-    : [];
+  s.plankton = Array.from({ length: Math.round((W * sandTop) / 350) }, () => ({
+    x: rand(0, W),
+    y: rand(2, sandTop - 2),
+    vx: rand(-0.6, 0.6),
+    vy: rand(-0.4, 0.4),
+    phase: rand(0, Math.PI * 2),
+    flash: 0,
+  }));
 
   const plantCount = Math.max(3, Math.round(W / 32));
   s.plants = Array.from({ length: plantCount }, (_, i) => {
@@ -496,30 +546,33 @@ export function layout(s: AquariumState, width: number, height: number) {
   paintBackground(s);
 
   if (s.fish.length === 0) {
-    for (const [kind, count] of s.night ? NIGHT_FISH : DAY_FISH) {
-      for (let i = 0; i < count; i++) s.fish.push(createFish(s, kind));
+    for (const [kind, count] of DAY_FISH) {
+      for (let i = 0; i < count; i++) s.fish.push(createFish(s, kind, "day"));
+    }
+    for (const [kind, count] of NIGHT_FISH) {
+      for (let i = 0; i < count; i++) s.fish.push(createFish(s, kind, "night"));
     }
     s.crab.x = rand(0, W - s.crab.sprite.w);
     s.shrimp.x = rand(0, W - s.shrimp.sprite.w);
+    s.beachBall.x = rand(0, W - s.beachBall.sprite.w);
   }
 
-  if (s.night) {
-    const count = Math.max(2, Math.round(W / 90));
-    while (s.jellies.length < count) s.jellies.push(createJelly(s));
-    s.jellies.length = count;
-    for (const j of s.jellies) {
-      j.x = clamp(j.x, 0, W - s.jellySprite.w);
-      j.y = clamp(j.y, 3, jellyMaxY(s));
-    }
+  const jellyCount = Math.max(2, Math.round(W / 90));
+  while (s.jellies.length < jellyCount) s.jellies.push(createJelly(s));
+  s.jellies.length = jellyCount;
+  for (const j of s.jellies) {
+    j.x = clamp(j.x, 0, W - s.jellySprite.w);
+    j.y = clamp(j.y, 3, jellyMaxY(s));
   }
 
   for (const f of s.fish) {
-    f.x = clamp(f.x, 0, W - f.sprite.w);
+    if (f.status === "in") f.x = clamp(f.x, 0, W - f.sprite.w);
     f.y = clamp(f.y, TOP, fishMaxY(s, f));
     f.depth = clamp(f.depth, TOP, fishMaxY(s, f));
   }
   s.crab.x = clamp(s.crab.x, 0, W - s.crab.sprite.w);
   s.shrimp.x = clamp(s.shrimp.x, 0, W - s.shrimp.sprite.w);
+  s.beachBall.x = clamp(s.beachBall.x, 0, W - s.beachBall.sprite.w);
   if (s.hermit.state === "home") s.hermit.x = hermitHomeX(s);
   s.hermit.x = clamp(s.hermit.x, 0, W - s.hermit.sprite.w);
   s.bubbles = s.bubbles.filter((b) => b.x < W && b.y < H);
@@ -530,7 +583,7 @@ export function layout(s: AquariumState, width: number, height: number) {
 // Themes
 // ---------------------------------------------------------------------------
 
-/** First row with a visible pixel in columns [from, to) — where a hat sits. */
+/** First row with a visible pixel in columns [from, to): where a hat sits. */
 function headTop(rows: string[], from: number, to: number): number {
   for (let y = 0; y < rows.length; y++) {
     if (/[^.]/.test(rows[y].slice(from, to))) return y;
@@ -538,39 +591,62 @@ function headTop(rows: string[], from: number, to: number): number {
   return 0;
 }
 
-function buildTheme(theme: ThemeDef): BuiltTheme {
-  let hat: BuiltTheme["hat"] = null;
-  if (theme.hat) {
-    const sprite = buildSprite([theme.hat.rows]);
-    const headTops = new Map<FishKind, number>();
-    for (const kind of Object.keys(FISH) as FishKind[]) {
-      const rows = FISH[kind].rows;
-      const ox = hatOffset(rows[0].length, sprite.w, theme.hat.anchor);
-      headTops.set(kind, headTop(rows, ox, ox + sprite.w));
+/** The fish's eye: the right-most black pixel in the front half. */
+function findEye(rows: string[]): { x: number; y: number } {
+  const w = rows[0].length;
+  let eye: { x: number; y: number } | null = null;
+  rows.forEach((row, y) => {
+    for (let x = w - 1; x >= w / 2; x--) {
+      if (row[x] === "k") {
+        if (!eye || x > eye.x) eye = { x, y };
+        break;
+      }
     }
-    hat = { sprite, who: theme.hat.who, anchor: theme.hat.anchor, headTop: headTops };
-  }
-  return {
-    decor: theme.decor.map((d) => {
-      const lit = d.glow ? new RegExp(`[^${d.glow}]`, "g") : null;
-      return {
-        sprites: d.variants.map(buildSprite),
-        glow: lit
-          ? d.variants.map((frames) =>
-              buildSprite(frames.map((rows) => rows.map((row) => row.replace(lit, ".")))),
-            )
-          : null,
-        count: d.count,
-        frameTime: d.frameTime ?? 0,
-      };
-    }),
-    hat,
-  };
+  });
+  return eye ?? { x: w - 2, y: Math.floor(rows.length / 2) };
 }
 
 /** Hat x offset on a right-facing fish of width w (default: just behind the snout). */
 const hatOffset = (w: number, hatW: number, anchor?: number) =>
   clamp(anchor === undefined ? w - hatW - 1 : Math.round(w * anchor - hatW / 2), 0, w - hatW);
+
+function buildTheme(theme: ThemeDef): BuiltTheme {
+  let hat: BuiltTheme["hat"] = null;
+  if (theme.hat) {
+    const def = theme.hat;
+    const sprite = buildSprite([def.rows]);
+    const offset = new Map<FishKind, { x: number; y: number }>();
+    for (const kind of Object.keys(FISH) as FishKind[]) {
+      const rows = FISH[kind].rows;
+      if (def.eye) {
+        const eye = findEye(rows);
+        offset.set(kind, { x: eye.x - def.eye[0], y: eye.y - def.eye[1] });
+      } else {
+        const x = hatOffset(rows[0].length, sprite.w, def.anchor);
+        offset.set(kind, { x, y: headTop(rows, x, x + sprite.w) - sprite.h + 1 });
+      }
+    }
+    hat = { sprite, who: def.who, offset };
+  }
+  return {
+    decor: theme.decor.map((d) => {
+      const variants = typeof d.variants === "function" ? d.variants() : d.variants;
+      const lit = d.glow ? new RegExp(`[^${d.glow}]`, "g") : null;
+      return {
+        sprites: variants.map(buildSprite),
+        glow: lit
+          ? variants.map((frames) =>
+              buildSprite(frames.map((rows) => rows.map((row) => row.replace(lit, ".")))),
+            )
+          : null,
+        count: d.count,
+        frameTime: d.frameTime ?? 0,
+        bubbles: d.bubbles ?? null,
+      };
+    }),
+    hat,
+  };
+}
 
 function builtTheme(s: AquariumState): BuiltTheme {
   let built = s.themeCache.get(s.theme.id);
@@ -581,19 +657,36 @@ function builtTheme(s: AquariumState): BuiltTheme {
   return built;
 }
 
+function newFlake(s: AquariumState, y: number): Flake {
+  const confetti = s.theme.confetti;
+  return {
+    x: rand(0, s.W),
+    y,
+    vy: confetti ? rand(3, 6) : rand(2, 5),
+    phase: rand(0, Math.PI * 2),
+    size: !confetti && Math.random() < 0.2 ? 2 : 1,
+    color: confetti ? pick(confetti) : "#f8fafc",
+  };
+}
+
 /** Place the current theme's decorations and effects for the current size. */
 function placeTheme(s: AquariumState) {
   const { W, sandTop, theme } = s;
-  const occupied = [...s.occupied];
+  // Prefer free sand; on narrow screens allow standing in front of corals.
+  const taken = [...s.occupied];
+  const corals = s.corals.map((c): [number, number] => [c.x - 1, c.x + c.sprite.w + 1]);
+  const fits = (x: number, w: number, ranges: [number, number][]) =>
+    !ranges.some(([a, b]) => x < b && x + w > a);
   s.decor = [];
   for (const group of builtTheme(s).decor) {
     for (let i = 0; i < group.count; i++) {
       const variant = i % group.sprites.length;
       const sprite = group.sprites[variant];
-      for (let attempt = 0; attempt < 20; attempt++) {
+      for (let attempt = 0; attempt < 40; attempt++) {
         const x = Math.round(rand(0, W - sprite.w));
-        if (!occupied.some(([a, b]) => x < b && x + sprite.w > a)) {
-          occupied.push([x - 1, x + sprite.w + 1]);
+        const ranges = attempt < 25 ? [...taken, ...corals] : taken;
+        if (fits(x, sprite.w, ranges)) {
+          taken.push([x - 1, x + sprite.w + 1]);
           s.decor.push({
             sprite,
             glow: group.glow?.[variant] ?? null,
@@ -601,6 +694,8 @@ function placeTheme(s: AquariumState) {
             y: surfaceAt(s, x + sprite.w / 2) - sprite.h + 2,
             frameTime: group.frameTime,
             phase: rand(0, 10),
+            bubbleX: group.bubbles,
+            bubbleTimer: rand(0, 0.5),
           });
           break;
         }
@@ -608,9 +703,10 @@ function placeTheme(s: AquariumState) {
     }
   }
 
-  s.snow = theme.snow
-    ? Array.from({ length: Math.round((W * sandTop) / 180) }, () => newFlake(s, rand(0, sandTop)))
-    : [];
+  s.flakes =
+    theme.snow || theme.confetti
+      ? Array.from({ length: Math.round((W * sandTop) / 180) }, () => newFlake(s, rand(0, sandTop)))
+      : [];
 
   s.icicles = [];
   if (theme.ice) {
@@ -630,16 +726,9 @@ function placeTheme(s: AquariumState) {
     });
   }
   for (const g of s.ghosts) g.y = clamp(g.y, 4, sandTop * 0.7);
-}
 
-function newFlake(s: AquariumState, y: number): Flake {
-  return {
-    x: rand(0, s.W),
-    y,
-    vy: rand(2, 5),
-    phase: rand(0, Math.PI * 2),
-    size: Math.random() < 0.2 ? 2 : 1,
-  };
+  if (!theme.fireworks) s.sparks = [];
+  if (!theme.hearts) s.hearts = [];
 }
 
 export function setTheme(s: AquariumState, id: ThemeId) {
@@ -648,19 +737,105 @@ export function setTheme(s: AquariumState, id: ThemeId) {
   if (s.W > 0) placeTheme(s);
 }
 
+function launchFirework(s: AquariumState) {
+  const x = rand(s.W * 0.1, s.W * 0.9);
+  const y = rand(s.sandTop * 0.1, s.sandTop * 0.45);
+  const colors = [pick(FIREWORK_COLORS), pick(FIREWORK_COLORS)];
+  const n = 18 + Math.floor(Math.random() * 8);
+  for (let i = 0; i < n; i++) {
+    const angle = (i / n) * Math.PI * 2 + rand(-0.1, 0.1);
+    const speed = rand(8, 14);
+    const life = rand(1.1, 1.6);
+    s.sparks.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life,
+      maxLife: life,
+      color: colors[i % 2],
+    });
+  }
+}
+
 function updateTheme(s: AquariumState, dt: number) {
-  for (const f of s.snow) {
+  const { theme } = s;
+
+  for (const f of s.flakes) {
     f.y += f.vy * dt;
-    f.x += Math.sin(s.t * 1.2 + f.phase) * 2 * dt;
+    f.x += Math.sin(s.t * (theme.confetti ? 2.5 : 1.2) + f.phase) * (theme.confetti ? 3 : 2) * dt;
     if (f.x < 0) f.x += s.W;
     if (f.x >= s.W) f.x -= s.W;
     if (f.y >= surfaceAt(s, f.x) - 1) Object.assign(f, newFlake(s, 0));
   }
+
   const gw = s.ghostSprite.w;
   for (const g of s.ghosts) {
     g.x += g.vx * dt;
     if (g.x > s.W) g.x = -gw;
     if (g.x < -gw) g.x = s.W;
+  }
+
+  // Champagne fizz and other bubbling decorations.
+  for (const d of s.decor) {
+    if (d.bubbleX === null) continue;
+    d.bubbleTimer -= dt;
+    if (d.bubbleTimer <= 0) {
+      d.bubbleTimer = rand(0.08, 0.3);
+      s.bubbles.push({
+        x: d.x + d.bubbleX + rand(-0.5, 0.5),
+        y: d.y - 1,
+        vy: rand(10, 16),
+        phase: rand(0, Math.PI * 2),
+        size: 1,
+      });
+    }
+  }
+
+  if (theme.fireworks) {
+    s.fireworkTimer -= dt;
+    if (s.fireworkTimer <= 0) {
+      s.fireworkTimer = rand(0.5, 1.8);
+      launchFirework(s);
+    }
+  }
+  for (const p of s.sparks) {
+    const drag = Math.exp(-1.6 * dt);
+    p.vx *= drag;
+    p.vy = p.vy * drag + 5 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+  }
+  s.sparks = s.sparks.filter((p) => p.life > 0);
+
+  if (theme.hearts) {
+    s.heartTimer -= dt;
+    const swimmers = s.fish.filter((f) => f.status === "in");
+    if (s.heartTimer <= 0 && swimmers.length > 0) {
+      s.heartTimer = rand(0.4, 1.4);
+      const f = pick(swimmers);
+      s.hearts.push({
+        x: f.facing === 1 ? f.x + f.sprite.w : f.x - 3,
+        y: f.y,
+        vy: rand(4, 7),
+        phase: rand(0, Math.PI * 2),
+        big: Math.random() < 0.35,
+      });
+    }
+  }
+  for (const h of s.hearts) h.y -= h.vy * dt;
+  s.hearts = s.hearts.filter((h) => h.y > 2);
+
+  if (theme.beachBall) {
+    const b = s.beachBall;
+    b.phase += dt;
+    b.x += b.vx * dt;
+    const maxX = s.W - b.sprite.w;
+    if (b.x <= 0 || b.x >= maxX) {
+      b.x = clamp(b.x, 0, maxX);
+      b.vx = -b.vx;
+    }
   }
 }
 
@@ -706,17 +881,48 @@ function nearestFood(s: AquariumState, x: number, y: number): Food | null {
   return best;
 }
 
+/** Day/night shift changes: fish swim off-screen to sleep and others come out. */
+function updateShift(s: AquariumState, f: Fish) {
+  const { w } = f.sprite;
+  if (wantsIn(f, s.darkness)) {
+    if (f.status === "out") {
+      // Enter from a random side at a random depth.
+      f.status = "entering";
+      f.heading = Math.random() < 0.5 ? 1 : -1;
+      f.x = f.heading === 1 ? -w : s.W;
+      f.y = f.depth = rand(TOP, fishMaxY(s, f));
+      f.vx = f.heading * f.cruise;
+      f.vy = 0;
+      f.facing = f.heading;
+    } else if (f.status === "leaving") {
+      f.status = "entering";
+      f.heading = flip(f.heading);
+    }
+  } else if (f.status === "in" || f.status === "entering") {
+    f.status = "leaving";
+    f.target = null;
+    f.heading = f.x + w / 2 < s.W / 2 ? -1 : 1;
+  }
+
+  if (f.status === "entering" && f.x >= 0 && f.x <= s.W - w) f.status = "in";
+  if (f.status === "leaving" && (f.x < -w - 1 || f.x > s.W + 1)) f.status = "out";
+}
+
 function updateFish(s: AquariumState, f: Fish, dt: number) {
+  updateShift(s, f);
+  if (f.status === "out") return;
+
   const { W } = s;
   const { w, h } = f.sprite;
   const minY = TOP;
   const maxDepth = fishMaxY(s, f);
   const maxY = Math.max(minY, s.sandTop - h + 1);
+  const free = f.status === "in";
   let tvx = 0;
   let tvy = 0;
 
   if (f.target?.eaten) f.target = null;
-  if (s.food.length > 0 && Math.random() < dt * (f.target ? 1 : 3)) {
+  if (free && s.food.length > 0 && Math.random() < dt * (f.target ? 1 : 3)) {
     f.target = nearestFood(s, f.x + w / 2, f.y + h / 2) ?? f.target;
   }
 
@@ -746,22 +952,26 @@ function updateFish(s: AquariumState, f: Fish, dt: number) {
   }
 
   if (!f.target) {
-    // Wander: occasionally turn, change speed or pick a new depth.
-    if (Math.random() < dt * 0.08) f.heading = flip(f.heading);
-    if (Math.random() < dt * 0.2) f.cruise = f.maxSpeed * rand(0.35, 0.85);
-    if (Math.random() < dt * 0.1) f.depth = rand(minY, maxDepth);
-    if (f.x < 2) f.heading = 1;
-    if (f.x > W - w - 2) f.heading = -1;
-    tvx = f.heading * f.cruise;
+    if (free) {
+      // Wander: occasionally turn, change speed or pick a new depth.
+      if (Math.random() < dt * 0.08) f.heading = flip(f.heading);
+      if (Math.random() < dt * 0.2) f.cruise = f.maxSpeed * rand(0.35, 0.85);
+      if (Math.random() < dt * 0.1) f.depth = rand(minY, maxDepth);
+      if (f.x < 2) f.heading = 1;
+      if (f.x > W - w - 2) f.heading = -1;
+    }
+    const speed = f.status === "leaving" ? f.maxSpeed * 0.9 : f.cruise;
+    tvx = f.heading * speed;
     tvy =
-      clamp((f.depth - f.y) * 0.5, -f.cruise * 0.5, f.cruise * 0.5) +
-      Math.sin(s.t * 1.3 + f.phase) * f.cruise * 0.25;
+      clamp((f.depth - f.y) * 0.5, -speed * 0.5, speed * 0.5) +
+      Math.sin(s.t * 1.3 + f.phase) * speed * 0.25;
   }
 
   const ease = Math.min(1, dt * (f.target ? 3 : 2));
   f.vx += (tvx - f.vx) * ease;
   f.vy += (tvy - f.vy) * ease;
-  f.x = clamp(f.x + f.vx * dt, 0, W - w);
+  f.x += f.vx * dt;
+  if (free) f.x = clamp(f.x, 0, W - w);
   f.y = clamp(f.y + f.vy * dt, minY, maxY);
   if (f.vx > 0.3) f.facing = 1;
   else if (f.vx < -0.3) f.facing = -1;
@@ -988,6 +1198,7 @@ function updatePlankton(s: AquariumState, dt: number) {
     // Plankton glows when a fish brushes past.
     for (const f of s.fish) {
       if (
+        f.status !== "out" &&
         p.x >= f.x - 1 &&
         p.x <= f.x + f.sprite.w + 1 &&
         p.y >= f.y - 1 &&
@@ -1002,6 +1213,10 @@ function updatePlankton(s: AquariumState, dt: number) {
 
 export function update(s: AquariumState, dt: number) {
   s.t += dt;
+
+  // Fade towards the wanted time of day.
+  const diff = s.targetDarkness - s.darkness;
+  s.darkness += clamp(diff, -FADE_RATE * dt, FADE_RATE * dt);
 
   for (const f of s.food) {
     if (f.landed) {
@@ -1040,7 +1255,7 @@ export function update(s: AquariumState, dt: number) {
   for (const b of s.bubbles) b.y -= b.vy * dt;
   s.bubbles = s.bubbles.filter((b) => b.y > 1);
 
-  if (s.night) {
+  if (s.darkness > 0) {
     for (const j of s.jellies) updateJelly(s, j, dt);
     updatePlankton(s, dt);
   }
@@ -1054,6 +1269,14 @@ export function update(s: AquariumState, dt: number) {
 function foodColor(s: AquariumState, f: Food) {
   const colors = s.theme.food ?? FOOD_COLORS;
   return colors[Math.floor(f.phase * 10) % colors.length];
+}
+
+function drawPeekingEyes(ctx: CanvasRenderingContext2D, s: AquariumState) {
+  const c = s.castle;
+  const y = c.y + c.sprite.h - 4;
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillRect(c.x + CASTLE_DOOR_X - 1, y, 1, 1);
+  ctx.fillRect(c.x + CASTLE_DOOR_X + 1, y, 1, 1);
 }
 
 function drawSnowySand(ctx: CanvasRenderingContext2D, s: AquariumState) {
@@ -1082,12 +1305,12 @@ function drawDecor(ctx: CanvasRenderingContext2D, s: AquariumState) {
   for (const d of s.decor) ctx.drawImage(d.sprite.right[decorFrame(s, d)], d.x, d.y);
 }
 
-function drawHats(ctx: CanvasRenderingContext2D, s: AquariumState) {
+function drawHats(ctx: CanvasRenderingContext2D, s: AquariumState, fish: Fish[]) {
   const hat = builtTheme(s).hat;
   if (!hat) return;
-  let wearers = s.fish;
+  let wearers = fish;
   if (hat.who === "largest") {
-    const largest = s.fish.reduce<Fish | null>(
+    const largest = fish.reduce<Fish | null>(
       (best, f) => (!best || f.sprite.w * f.sprite.h > best.sprite.w * best.sprite.h ? f : best),
       null,
     );
@@ -1095,20 +1318,20 @@ function drawHats(ctx: CanvasRenderingContext2D, s: AquariumState) {
   }
   const { sprite } = hat;
   for (const f of wearers) {
-    const ox = hatOffset(f.sprite.w, sprite.w, hat.anchor);
-    const x = Math.round(f.x) + (f.facing === 1 ? ox : f.sprite.w - ox - sprite.w);
-    const y = Math.round(f.y) + (hat.headTop.get(f.kind) ?? 0) - sprite.h + 1;
+    const off = hat.offset.get(f.kind) ?? { x: 0, y: 0 };
+    const x = Math.round(f.x) + (f.facing === 1 ? off.x : f.sprite.w - off.x - sprite.w);
+    const y = Math.round(f.y) + off.y;
     ctx.drawImage(f.facing === 1 ? sprite.right[0] : sprite.left[0], x, y);
   }
 }
 
-function drawSnow(ctx: CanvasRenderingContext2D, s: AquariumState) {
-  ctx.fillStyle = "#f8fafc";
-  for (const f of s.snow) {
+function drawFlakes(ctx: CanvasRenderingContext2D, s: AquariumState) {
+  for (const f of s.flakes) {
     const x = Math.round(f.x);
     const y = Math.round(f.y);
+    ctx.fillStyle = f.color;
     if (f.size === 1) {
-      ctx.globalAlpha = 0.8;
+      ctx.globalAlpha = 0.85;
       ctx.fillRect(x, y, 1, 1);
     } else {
       ctx.globalAlpha = 0.6;
@@ -1119,26 +1342,115 @@ function drawSnow(ctx: CanvasRenderingContext2D, s: AquariumState) {
   ctx.globalAlpha = 1;
 }
 
-/** Self-lit things drawn after any night darkening. */
-function drawGlow(ctx: CanvasRenderingContext2D, s: AquariumState) {
-  const { t } = s;
-  if (s.night) {
-    for (const d of s.decor) {
-      if (!d.glow) continue;
-      const img = d.glow.right[decorFrame(s, d)];
-      ctx.globalCompositeOperation = "lighter";
-      ctx.globalAlpha = 0.18;
-      for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) ctx.drawImage(img, d.x + dx, d.y + dy);
-      ctx.globalCompositeOperation = "source-over";
-      ctx.globalAlpha = 1;
-      ctx.drawImage(img, d.x, d.y);
+function drawHearts(ctx: CanvasRenderingContext2D, s: AquariumState) {
+  for (const h of s.hearts) {
+    const sprite = s.heartSprites[h.big ? 1 : 0];
+    const x = Math.round(h.x + Math.sin(s.t * 2 + h.phase) * 1.5);
+    ctx.globalAlpha = clamp(h.y / 12, 0, 0.9);
+    ctx.drawImage(sprite.right[0], x, Math.round(h.y));
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBeachBall(ctx: CanvasRenderingContext2D, s: AquariumState) {
+  const b = s.beachBall;
+  // Half submerged: the canvas top edge is the water line.
+  const y = -2 + Math.round(Math.sin(b.phase * 2) * 0.6);
+  ctx.drawImage(b.sprite.right[0], Math.round(b.x), y);
+}
+
+/** Night overlay, blended in by darkness d. */
+function drawNight(ctx: CanvasRenderingContext2D, s: AquariumState, d: number) {
+  const { W, H, t } = s;
+  const mix = (c: number) => Math.round(255 + (c - 255) * d);
+  ctx.globalCompositeOperation = "multiply";
+  ctx.fillStyle = `rgb(${mix(NIGHT_TINT[0])},${mix(NIGHT_TINT[1])},${mix(NIGHT_TINT[2])})`;
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "source-over";
+
+  // Moonbeam.
+  ctx.fillStyle = "#c7d2fe";
+  ctx.globalAlpha = 0.05 * d;
+  const beamX = W * 0.25 + Math.sin(t * 0.2) * 3;
+  for (let y = 0; y < s.sandTop; y++) ctx.fillRect(Math.round(beamX + y * 0.25), y, 7, 1);
+
+  ctx.globalAlpha = 0.4 * d;
+  for (let x = 0; x < W; x++) {
+    if (Math.sin(x * 0.25 + t * 2) > 0.6) ctx.fillRect(x, 0, 1, 1);
+  }
+
+  ctx.globalAlpha = 0.25 * d;
+  for (const f of s.food) {
+    ctx.fillStyle = foodColor(s, f);
+    ctx.fillRect(Math.round(f.x), Math.round(f.y), 1, 1);
+  }
+
+  // Bioluminescent plankton.
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = GLOW;
+  for (const p of s.plankton) {
+    const twinkle = Math.sin(t * 2 + p.phase) * 0.5 + 0.5;
+    const x = Math.round(p.x);
+    const y = Math.round(p.y);
+    if (p.flash > 0.2) {
+      const a = p.flash * d;
+      ctx.globalAlpha = a * 0.12;
+      ctx.fillRect(x - 2, y - 1, 5, 3);
+      ctx.fillRect(x - 1, y - 2, 3, 5);
+      ctx.globalAlpha = a * 0.3;
+      ctx.fillRect(x - 1, y - 1, 3, 3);
+      ctx.globalAlpha = a;
+      ctx.fillRect(x, y, 1, 1);
+    } else {
+      ctx.globalAlpha = (0.12 + twinkle * 0.25) * d;
+      ctx.fillRect(x, y, 1, 1);
     }
   }
+
+  if (s.hermit.state === "home" && s.hermit.peeking) {
+    ctx.globalAlpha = 0.7 * d;
+    drawPeekingEyes(ctx, s);
+  }
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
+}
+
+/** Self-lit things drawn after any night darkening. */
+function drawGlow(ctx: CanvasRenderingContext2D, s: AquariumState, d: number) {
+  const { t } = s;
+  if (d > 0.01) {
+    for (const dec of s.decor) {
+      if (!dec.glow) continue;
+      const img = dec.glow.right[decorFrame(s, dec)];
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.18 * d;
+      for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        ctx.drawImage(img, dec.x + dx, dec.y + dy);
+      }
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = d;
+      ctx.drawImage(img, dec.x, dec.y);
+    }
+  }
+
   for (const g of s.ghosts) {
     const frames = g.vx > 0 ? s.ghostSprite.right : s.ghostSprite.left;
     const bob = Math.sin(t * 1.2 + g.phase) * 3;
     ctx.globalAlpha = 0.45 + Math.sin(t * 1.5 + g.phase) * 0.2;
     ctx.drawImage(frames[Math.floor(t * 2 + g.phase) % 2], Math.round(g.x), Math.round(g.y + bob));
+  }
+
+  for (const p of s.sparks) {
+    const a = clamp(p.life / p.maxLife, 0, 1);
+    const x = Math.round(p.x);
+    const y = Math.round(p.y);
+    ctx.fillStyle = p.color;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = a * (0.1 + 0.2 * d);
+    ctx.fillRect(x - 1, y - 1, 3, 3);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = a;
+    ctx.fillRect(x, y, 1, 1);
   }
   ctx.globalAlpha = 1;
 
@@ -1153,9 +1465,9 @@ function drawGlow(ctx: CanvasRenderingContext2D, s: AquariumState) {
       const on = (i + Math.floor(t * 2)) % 2 === 0;
       const y = wireY(x) + 1;
       ctx.fillStyle = colors[i % colors.length];
-      if (on && s.night) {
+      if (on && d > 0.01) {
         ctx.globalCompositeOperation = "lighter";
-        ctx.globalAlpha = 0.2;
+        ctx.globalAlpha = 0.2 * d;
         ctx.fillRect(x - 1, y - 1, 3, 3);
         ctx.globalCompositeOperation = "source-over";
       }
@@ -1166,76 +1478,15 @@ function drawGlow(ctx: CanvasRenderingContext2D, s: AquariumState) {
   }
 }
 
-function drawPeekingEyes(ctx: CanvasRenderingContext2D, s: AquariumState) {
-  const c = s.castle;
-  const y = c.y + c.sprite.h - 4;
-  ctx.fillStyle = "#f8fafc";
-  ctx.fillRect(c.x + CASTLE_DOOR_X - 1, y, 1, 1);
-  ctx.fillRect(c.x + CASTLE_DOOR_X + 1, y, 1, 1);
-}
-
-function drawNight(ctx: CanvasRenderingContext2D, s: AquariumState) {
-  const { W, H, t } = s;
-  ctx.globalCompositeOperation = "multiply";
-  ctx.fillStyle = "#34428a";
-  ctx.fillRect(0, 0, W, H);
-  ctx.globalCompositeOperation = "source-over";
-
-  // Moonbeam.
-  ctx.fillStyle = "#c7d2fe";
-  ctx.globalAlpha = 0.05;
-  const beamX = W * 0.25 + Math.sin(t * 0.2) * 3;
-  for (let y = 0; y < s.sandTop; y++) ctx.fillRect(Math.round(beamX + y * 0.25), y, 7, 1);
-
-  ctx.globalAlpha = 0.4;
-  for (let x = 0; x < W; x++) {
-    if (Math.sin(x * 0.25 + t * 2) > 0.6) ctx.fillRect(x, 0, 1, 1);
-  }
-
-  ctx.globalAlpha = 0.25;
-  for (const f of s.food) {
-    ctx.fillStyle = foodColor(s, f);
-    ctx.fillRect(Math.round(f.x), Math.round(f.y), 1, 1);
-  }
-
-  // Bioluminescent plankton.
-  ctx.globalCompositeOperation = "lighter";
-  ctx.fillStyle = GLOW;
-  for (const p of s.plankton) {
-    const twinkle = Math.sin(t * 2 + p.phase) * 0.5 + 0.5;
-    const x = Math.round(p.x);
-    const y = Math.round(p.y);
-    if (p.flash > 0.2) {
-      const a = p.flash;
-      ctx.globalAlpha = a * 0.12;
-      ctx.fillRect(x - 2, y - 1, 5, 3);
-      ctx.fillRect(x - 1, y - 2, 3, 5);
-      ctx.globalAlpha = a * 0.3;
-      ctx.fillRect(x - 1, y - 1, 3, 3);
-      ctx.globalAlpha = a;
-      ctx.fillRect(x, y, 1, 1);
-    } else {
-      ctx.globalAlpha = 0.12 + twinkle * 0.25;
-      ctx.fillRect(x, y, 1, 1);
-    }
-  }
-
-  if (s.hermit.state === "home" && s.hermit.peeking) {
-    ctx.globalAlpha = 0.7;
-    drawPeekingEyes(ctx, s);
-  }
-  ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = 1;
-}
-
 export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
   const { W, t } = s;
+  const d = s.darkness;
   ctx.drawImage(s.background, 0, 0);
   if (s.theme.snowySand) drawSnowySand(ctx, s);
 
   // Slanted light rays.
-  ctx.fillStyle = "#ffffff";
-  ctx.globalAlpha = 0.05;
+  ctx.fillStyle = s.theme.sunny ? "#fff7d6" : "#ffffff";
+  ctx.globalAlpha = s.theme.sunny ? 0.09 : 0.05;
   for (let i = 0; i < 3; i++) {
     const x0 = (W / 3) * i + W / 8 + Math.sin(t * 0.3 + i * 2) * 4;
     for (let y = 0; y < s.sandTop; y++) {
@@ -1293,20 +1544,24 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
       ctx.fillRect(x, y + 1, 1, 1);
     }
   }
+  drawHearts(ctx, s);
 
   // Bigger fish behind smaller ones.
-  for (const f of [...s.fish].sort((a, b) => b.sprite.w - a.sprite.w)) {
+  const visible = s.fish.filter((f) => f.status !== "out");
+  for (const f of [...visible].sort((a, b) => b.sprite.w - a.sprite.w)) {
     const frames = f.facing === 1 ? f.sprite.right : f.sprite.left;
     ctx.drawImage(frames[f.frame], Math.round(f.x), Math.round(f.y));
   }
-  drawHats(ctx, s);
+  drawHats(ctx, s, visible);
 
-  ctx.globalAlpha = 0.85;
-  for (const j of s.jellies) {
-    const frame = j.frame === 1 ? 1 : Math.floor(t * 1.5 + j.phase) % 2 ? 2 : 0;
-    ctx.drawImage(s.jellySprite.right[frame], Math.round(j.x), Math.round(j.y));
+  if (d > 0.01) {
+    ctx.globalAlpha = 0.85 * d;
+    for (const j of s.jellies) {
+      const frame = j.frame === 1 ? 1 : Math.floor(t * 1.5 + j.phase) % 2 ? 2 : 0;
+      ctx.drawImage(s.jellySprite.right[frame], Math.round(j.x), Math.round(j.y));
+    }
+    ctx.globalAlpha = 1;
   }
-  ctx.globalAlpha = 1;
 
   for (const g of s.grass) {
     const base = surfaceAt(s, g.x);
@@ -1333,13 +1588,14 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
     ctx.drawImage(frames[h.frame], Math.round(h.x), Math.round(hy));
   }
 
-  drawSnow(ctx, s);
+  drawFlakes(ctx, s);
+  if (s.theme.beachBall) drawBeachBall(ctx, s);
   if (s.theme.tint) {
     ctx.globalCompositeOperation = "multiply";
     ctx.fillStyle = s.theme.tint;
     ctx.fillRect(0, 0, s.W, s.H);
     ctx.globalCompositeOperation = "source-over";
   }
-  if (s.night) drawNight(ctx, s);
-  drawGlow(ctx, s);
+  if (d > 0.001) drawNight(ctx, s, d);
+  drawGlow(ctx, s, d);
 }

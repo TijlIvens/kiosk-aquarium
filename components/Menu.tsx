@@ -1,15 +1,17 @@
 "use client";
 
-import Link from "next/link";
-import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
   cycleThemeChoice,
+  cycleTimeChoice,
   setThemeChoice,
+  setTimeChoice,
+  useAutoIsNight,
   useAutoTheme,
   useThemeChoice,
-} from "@/components/aquarium/themeStore";
-import { THEMES, THEME_IDS, type ThemeChoice } from "@/components/aquarium/themes";
+  useTimeChoice,
+} from "@/components/aquarium/prefs";
+import { THEMES, THEME_IDS } from "@/components/aquarium/themes";
 
 /** Height (px) of the strip at the bottom of the screen where a swipe-up can start. */
 const EDGE = 48;
@@ -17,11 +19,6 @@ const EDGE = 48;
 const THRESHOLD = 60;
 /** Movement (px) before a touch on the open menu counts as a drag rather than a tap. */
 const SLOP = 6;
-
-const MODES = [
-  { href: "/", label: "Day" },
-  { href: "/night", label: "Night" },
-];
 
 type Gesture = {
   id: number;
@@ -31,9 +28,10 @@ type Gesture = {
 };
 
 export function Menu() {
-  const pathname = usePathname();
   const themeChoice = useThemeChoice();
+  const timeChoice = useTimeChoice();
   const autoTheme = useAutoTheme();
+  const autoIsNight = useAutoIsNight();
   const [open, setOpen] = useState(false);
   /** While a finger is dragging the sheet: how much of it is visible, 0..1. */
   const [drag, setDrag] = useState<number | null>(null);
@@ -45,7 +43,7 @@ export function Menu() {
     if (open) sheetRef.current?.focus({ preventScroll: true });
   }, [open]);
 
-  // Keyboard: M toggles, Escape closes.
+  // Keyboard: M toggles the menu, T/N cycle theme/time, Escape closes.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -53,6 +51,7 @@ export function Menu() {
       if (el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? "")) return;
       if (e.key === "m" || e.key === "M") setOpen((o) => !o);
       else if (e.key === "t" || e.key === "T") cycleThemeChoice();
+      else if (e.key === "n" || e.key === "N") cycleTimeChoice();
       else if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
@@ -156,41 +155,38 @@ export function Menu() {
         <div className="border-2 border-b-0 border-[#7dd3fc]/40 bg-[#0b2540]/95 px-5 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] font-mono text-sm text-[#dbeafe] backdrop-blur">
           <div className="mx-auto mb-4 h-1 w-10 bg-[#7dd3fc]/50" />
 
-          <h2 className="mb-3 text-xs tracking-[0.2em] text-[#7dd3fc] uppercase">
-            Aquarium
-          </h2>
+          <SectionTitle id="menu-time">Time</SectionTitle>
+          <div role="radiogroup" aria-labelledby="menu-time" className="grid grid-cols-3 gap-2">
+            <Option
+              active={timeChoice === "auto"}
+              onSelect={() => setTimeChoice("auto")}
+              label={autoIsNight === null ? "Auto" : `Auto · ${autoIsNight ? "Night" : "Day"}`}
+            />
+            <Option active={timeChoice === "day"} onSelect={() => setTimeChoice("day")} label="Day" />
+            <Option
+              active={timeChoice === "night"}
+              onSelect={() => setTimeChoice("night")}
+              label="Night"
+            />
+          </div>
 
-          <h2 className="sr-only">Time of day</h2>
-          <nav className="grid grid-cols-2 gap-2">
-            {MODES.map(({ href, label }) => {
-              const active = pathname === href;
-              return (
-                <Link
-                  key={href}
-                  href={href}
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => setOpen(false)}
-                  className={optionClass(active)}
-                >
-                  {label}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <h2 className="mt-5 mb-3 text-xs tracking-[0.2em] text-[#7dd3fc] uppercase">
+          <SectionTitle id="menu-theme" className="mt-5">
             Theme
-          </h2>
-
-          <div role="radiogroup" aria-label="Theme" className="grid grid-cols-3 gap-2">
-            <ThemeOption
-              choice="auto"
-              current={themeChoice}
+          </SectionTitle>
+          <div role="radiogroup" aria-labelledby="menu-theme" className="grid grid-cols-3 gap-2">
+            <Option
+              active={themeChoice === "auto"}
+              onSelect={() => setThemeChoice("auto")}
               className="col-span-3"
               label={autoTheme ? `Auto · ${THEMES[autoTheme].label}` : "Auto"}
             />
             {THEME_IDS.map((id) => (
-              <ThemeOption key={id} choice={id} current={themeChoice} label={THEMES[id].label} />
+              <Option
+                key={id}
+                active={themeChoice === id}
+                onSelect={() => setThemeChoice(id)}
+                label={THEMES[id].label}
+              />
             ))}
           </div>
 
@@ -200,6 +196,9 @@ export function Menu() {
             </li>
             <li>
               <Key>M</Key> or swipe up from the bottom to open this menu
+            </li>
+            <li>
+              <Key>N</Key> switch day / night
             </li>
             <li>
               <Key>T</Key> switch theme
@@ -220,24 +219,39 @@ const optionClass = (active: boolean) =>
     ? "border-[#7dd3fc] bg-[#7dd3fc] text-[#03091e]"
     : "border-[#7dd3fc]/40 hover:bg-white/5 focus-visible:bg-white/5");
 
-function ThemeOption({
-  choice,
-  current,
+function SectionTitle({
+  id,
+  className = "",
+  children,
+}: {
+  id: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <h2 id={id} className={`mb-3 text-xs tracking-[0.2em] text-[#7dd3fc] uppercase ${className}`}>
+      {children}
+    </h2>
+  );
+}
+
+function Option({
+  active,
+  onSelect,
   label,
   className = "",
 }: {
-  choice: ThemeChoice;
-  current: ThemeChoice;
+  active: boolean;
+  onSelect: () => void;
   label: string;
   className?: string;
 }) {
-  const active = choice === current;
   return (
     <button
       type="button"
       role="radio"
       aria-checked={active}
-      onClick={() => setThemeChoice(choice)}
+      onClick={onSelect}
       className={`${optionClass(active)} ${className}`}
     >
       {label}
