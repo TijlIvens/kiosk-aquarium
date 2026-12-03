@@ -1,10 +1,22 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { createAquarium, draw, dropFood, layout, setTheme, update } from "./engine";
+import {
+  createAquarium,
+  draw,
+  hitTest,
+  interact,
+  layout,
+  setTheme,
+  stir,
+  update,
+} from "./engine";
 import { getThemeChoice, getTimeChoice, type TimeChoice } from "./prefs";
 import { darknessAt } from "./sky";
 import { resolveTheme, type ThemeChoice } from "./themes";
+
+/** Screen pixels a press may move and still count as a tap. */
+const TAP_SLOP = 8;
 
 /** How often "auto" theme and time-of-day are re-evaluated (ms). */
 const AUTO_CHECK_MS = 10_000;
@@ -38,15 +50,63 @@ export function Aquarium() {
     resize();
     window.addEventListener("resize", resize);
 
-    const onPointerDown = (e: PointerEvent) => {
+    // A tap pokes whatever is under it (or drops food); a drag stirs the water.
+    const toLogical = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
-      dropFood(
-        state,
-        (e.clientX - rect.left) / state.scale,
-        (e.clientY - rect.top) / state.scale,
-      );
+      return { x: (e.clientX - rect.left) / state.scale, y: (e.clientY - rect.top) / state.scale };
     };
+    let press: {
+      id: number;
+      screenX: number;
+      screenY: number;
+      last: { x: number; y: number };
+      dragging: boolean;
+    } | null = null;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (press) return;
+      canvas.setPointerCapture(e.pointerId);
+      press = { id: e.pointerId, screenX: e.clientX, screenY: e.clientY, last: toLogical(e), dragging: false };
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const p = toLogical(e);
+      if (!press || e.pointerId !== press.id) {
+        if (e.pointerType === "mouse") {
+          canvas.style.cursor = hitTest(state, p.x, p.y) ? "pointer" : "";
+        }
+        return;
+      }
+      if (!press.dragging) {
+        press.dragging = Math.hypot(e.clientX - press.screenX, e.clientY - press.screenY) > TAP_SLOP;
+      }
+      if (press.dragging) {
+        stir(state, p.x, p.y, Math.hypot(p.x - press.last.x, p.y - press.last.y));
+        press.last = p;
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!press || e.pointerId !== press.id) return;
+      if (!press.dragging) {
+        const rect = canvas.getBoundingClientRect();
+        interact(
+          state,
+          (press.screenX - rect.left) / state.scale,
+          (press.screenY - rect.top) / state.scale,
+        );
+      }
+      press = null;
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      if (press && e.pointerId === press.id) press = null;
+    };
+
     canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointercancel", onPointerCancel);
 
     let lastCheck = performance.now();
     const syncPrefs = (frameTime: number) => {
@@ -79,6 +139,9 @@ export function Aquarium() {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
       canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerCancel);
     };
   }, []);
 

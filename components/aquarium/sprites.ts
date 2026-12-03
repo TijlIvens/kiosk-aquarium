@@ -56,7 +56,8 @@ export type FishKind =
   | "grouper"
   | "cardinal"
   | "sweeper"
-  | "soldier";
+  | "soldier"
+  | "puffer";
 
 export type FishDef = {
   /** Number of leftmost columns that make up the tail (animated). */
@@ -155,6 +156,18 @@ export const FISH: Record<FishKind, FishDef> = {
       ".....RRRRR...",
     ],
   },
+  puffer: {
+    tail: 2,
+    speed: 6,
+    rows: [
+      "....nnnn...",
+      "N.nnNnnnn..",
+      "NNnNnnnwkn.",
+      "NNnnnnnnnnn",
+      "N.nwwwwwnn.",
+      "...nwwwn...",
+    ],
+  },
 };
 
 export const DAY_FISH: [FishKind, number][] = [
@@ -163,6 +176,7 @@ export const DAY_FISH: [FishKind, number][] = [
   ["yellow", 3],
   ["tetra", 4],
   ["grouper", 1],
+  ["puffer", 1],
 ];
 
 export const NIGHT_FISH: [FishKind, number][] = [
@@ -397,3 +411,68 @@ export function tailFlickFrame(rows: string[], tail: number): string[] {
       (rows[i + 1] ?? ".".repeat(row.length)).slice(0, tail) + row.slice(tail),
   );
 }
+
+// --- Interactive props -----------------------------------------------------
+
+/** The pufferfish blown up after being poked. */
+export const PUFFER_INFLATED = [
+  ".....N.N....",
+  "...nnnnnnn..",
+  "..nnNnnNnnn.",
+  "NnnnnnnnnwkN",
+  "NNnnNnnnnnn.",
+  "NNnwwwwwwnnN",
+  "N.nwwwwwwnn.",
+  "..nnwwwwnn..",
+  "...nnnnnn...",
+  ".....N.N....",
+];
+
+/** Crab with its claws raised, when poked. */
+export const CRAB_SNAP = [
+  "r.r.k...k.r.r",
+  ".r..r...r..r.",
+  ".rrrrrrrrrrr.",
+  "..rrrrrrrrr..",
+  "..rRrrrrrRr..",
+  ".r.r.....r.r.",
+];
+
+export const CHEST_CLOSED = [
+  ".CCCCCCCCCC.",
+  "CBBBBBBBBBBC",
+  "CBBBBBBBBBBC",
+  "YYYYYAAYYYYY",
+  "CBBBBAABBBBC",
+  "CBBBBBBBBBBC",
+  "CBBBBBBBBBBC",
+  "CCCCCCCCCCCC",
+];
+
+export const CHEST_OPEN = [
+  ".CCCCCCCCCC.",
+  "CBBBBBBBBBBC",
+  "CBBBBBBBBBBC",
+  "YYYYYYYYYYYY",
+  "C.A.AA.A.A.C",
+  "YAAYAAAYAAAY",
+  "CBBBBAABBBBC",
+  "CBBBBBBBBBBC",
+  "CBBBBBBBBBBC",
+  "CCCCCCCCCCCC",
+];
+
+export const CLAM_CLOSED = ["..PXXXP..", ".PXXXXXP.", "PXXXXXXXP", "PPPPPPPPP"];
+
+export const CLAM_OPEN = [
+  "PPXXXP...",
+  "PXXXXXP..",
+  ".PPPPPPP.",
+  "..J.w.J..",
+  "PJJJJJJJP",
+  "PXXXXXXXP",
+  "PPPPPPPPP",
+];
+
+/** Pearl position inside CLAM_OPEN. */
+export const PEARL = { x: 4, y: 3 };

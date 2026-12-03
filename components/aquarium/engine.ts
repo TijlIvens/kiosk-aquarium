@@ -9,6 +9,13 @@ import {
   JELLY_FRAMES,
   NIGHT_FISH,
   SHRIMP_FRAMES,
+  CHEST_CLOSED,
+  CHEST_OPEN,
+  CLAM_CLOSED,
+  CLAM_OPEN,
+  CRAB_SNAP,
+  PEARL,
+  PUFFER_INFLATED,
   buildSprite,
   tailFlickFrame,
   type FishKind,
@@ -86,6 +93,11 @@ type Fish = {
   frame: number;
   tailTimer: number;
   target: Food | null;
+  /** Seconds left darting away after being poked or scared. */
+  startle: number;
+  startleVy: number;
+  /** Seconds left puffed up (pufferfish only). */
+  puff: number;
 };
 
 type Plant = {
@@ -119,8 +131,15 @@ type Shrimp = Walker & {
   target: Food | null;
 };
 
+type Crab = Walker & {
+  /** Seconds left scuttling away with claws raised after being poked. */
+  snap: number;
+};
+
 type Hermit = Walker & {
   state: "home" | "emerging" | "out" | "returning" | "entering";
+  /** Seconds left hiding in its shell after being poked. */
+  hide: number;
   stepTimer: number;
   peeking: boolean;
   peekTimer: number;
@@ -159,6 +178,18 @@ type Decor = {
   bubbleX: number | null;
   bubbleTimer: number;
 };
+
+/** A chest or clam that opens when tapped (and now and then by itself). */
+type Prop = {
+  closed: Sprite;
+  open: Sprite;
+  x: number;
+  openTimer: number;
+  autoTimer: number;
+};
+
+type Coin = { x: number; y: number; vx: number; vy: number; life: number; landed: boolean };
+type Pop = { x: number; y: number; life: number };
 
 type Flake = { x: number; y: number; vy: number; phase: number; size: 1 | 2; color: string };
 type Ghost = { x: number; y: number; vx: number; phase: number };
@@ -205,7 +236,7 @@ export type AquariumState = {
   corals: Coral[];
   grass: Grass[];
   spawners: Spawner[];
-  crab: Walker;
+  crab: Crab;
   shrimp: Shrimp;
   castle: Castle;
   hermit: Hermit;
@@ -227,6 +258,11 @@ export type AquariumState = {
   heartTimer: number;
   heartSprites: Sprite[];
   beachBall: { sprite: Sprite; x: number; vx: number; phase: number };
+  chest: Prop;
+  clam: Prop;
+  coins: Coin[];
+  pops: Pop[];
+  puffSprite: Sprite;
 };
 
 // ---------------------------------------------------------------------------
@@ -297,13 +333,15 @@ export function createAquarium(theme: ThemeId = "classic", darkness = 0): Aquari
     grass: [],
     spawners: [],
     crab: {
-      sprite: buildSprite(CRAB_FRAMES),
+      // Frames 0-1 walk, frame 2 has the claws raised.
+      sprite: buildSprite([...CRAB_FRAMES, CRAB_SNAP]),
       x: 0,
       dir: 1,
       walking: true,
       timer: 3,
       frame: 0,
       frameTimer: 0,
+      snap: 0,
     },
     shrimp: {
       sprite: buildSprite(SHRIMP_FRAMES),
@@ -331,6 +369,7 @@ export function createAquarium(theme: ThemeId = "classic", darkness = 0): Aquari
       frameTimer: 0,
       peeking: false,
       peekTimer: 1,
+      hide: 0,
     },
     jellySprite: buildSprite(JELLY_FRAMES),
     jellies: [],
@@ -349,6 +388,23 @@ export function createAquarium(theme: ThemeId = "classic", darkness = 0): Aquari
     heartTimer: 1,
     heartSprites: HEART_SPRITES.map((rows) => buildSprite([rows])),
     beachBall: { sprite: buildSprite([BEACH_BALL]), x: 0, vx: 2, phase: 0 },
+    chest: {
+      closed: buildSprite([CHEST_CLOSED]),
+      open: buildSprite([CHEST_OPEN]),
+      x: 0,
+      openTimer: 0,
+      autoTimer: rand(20, 40),
+    },
+    clam: {
+      closed: buildSprite([CLAM_CLOSED]),
+      open: buildSprite([CLAM_OPEN]),
+      x: 0,
+      openTimer: 0,
+      autoTimer: rand(10, 25),
+    },
+    coins: [],
+    pops: [],
+    puffSprite: buildSprite([PUFFER_INFLATED]),
   };
 }
 
@@ -376,6 +432,9 @@ function createFish(s: AquariumState, kind: FishKind, shift: Fish["shift"]): Fis
     frame: 0,
     tailTimer: rand(0, 0.3),
     target: null,
+    startle: 0,
+    startleVy: 0,
+    puff: 0,
   };
   fish.status = wantsIn(fish, s.darkness) ? "in" : "out";
   return fish;
@@ -444,6 +503,21 @@ function placeScenery(s: AquariumState) {
     [castleL - 2, castleR + 2],
     ...s.rocks.map((r): [number, number] => [r.x - r.rx - 1, r.x + r.rx + 1]),
   ];
+  // Chest and clam get their own spot on the sand.
+  for (const prop of [s.chest, s.clam]) {
+    const w = prop.open.w;
+    let x = Math.round(rand(0, W - w));
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const c = Math.round(rand(0, W - w));
+      if (!s.occupied.some(([a, b]) => c < b && c + w > a)) {
+        x = c;
+        break;
+      }
+    }
+    prop.x = x;
+    s.occupied.push([x - 1, x + w + 1]);
+  }
+
   const occupied = [...s.occupied];
   const coralNames = Object.keys(s.coralSprites).sort(() => Math.random() - 0.5);
   const coralCount = Math.max(2, Math.round(W / 45));
@@ -466,6 +540,8 @@ function placeScenery(s: AquariumState) {
   for (let i = 0, tufts = Math.round(W / 10); i < tufts; i++) {
     const cx = Math.round(rand(0, W - 1));
     if (Math.abs(cx - door) < 5) continue;
+    // Keep the chest and clam visible.
+    if ([s.chest, s.clam].some((p) => cx > p.x - 4 && cx < p.x + p.open.w + 4)) continue;
     const blades = 3 + Math.floor(Math.random() * 3);
     for (let b = 0; b < blades; b++) {
       s.grass.push({
@@ -863,6 +939,220 @@ export function dropFood(s: AquariumState, x: number, y: number) {
   }
 }
 
+const propSprite = (p: Prop) => (p.openTimer > 0 ? p.open : p.closed);
+const propY = (s: AquariumState, p: Prop) => {
+  const sprite = propSprite(p);
+  return surfaceAt(s, p.x + sprite.w / 2) - sprite.h + 2;
+};
+const crabY = (s: AquariumState) =>
+  surfaceAt(s, s.crab.x + s.crab.sprite.w / 2) - s.crab.sprite.h + 2;
+const shrimpY = (s: AquariumState) =>
+  surfaceAt(s, s.shrimp.x + s.shrimp.sprite.w / 2) - s.shrimp.sprite.h + 1 - s.shrimp.hop;
+const hermitY = (s: AquariumState) =>
+  surfaceAt(s, s.hermit.x + s.hermit.sprite.w / 2) - s.hermit.sprite.h + 1;
+const bubbleX = (s: AquariumState, b: Bubble) => b.x + Math.sin(s.t * 3 + b.phase) * 0.8;
+
+/** Where a fish is drawn (a puffed-up pufferfish is bigger, around the same centre). */
+function fishBox(s: AquariumState, f: Fish) {
+  const sprite = f.puff > 0 ? s.puffSprite : f.sprite;
+  return {
+    sprite,
+    x: Math.round(f.x + f.sprite.w / 2 - sprite.w / 2),
+    y: Math.round(f.y + f.sprite.h / 2 - sprite.h / 2),
+  };
+}
+
+/** Fish in the order they are drawn (bigger ones behind). */
+const drawnFish = (s: AquariumState) =>
+  s.fish.filter((f) => f.status !== "out").sort((a, b) => b.sprite.w - a.sprite.w);
+
+const within = (x: number, y: number, bx: number, by: number, w: number, h: number, m = 1) =>
+  x >= bx - m && x < bx + w + m && y >= by - m && y < by + h + m;
+
+export type Hit =
+  | { kind: "fish"; fish: Fish }
+  | { kind: "bubble"; bubble: Bubble }
+  | { kind: "crab" | "shrimp" | "hermit" | "castle" | "chest" | "clam" };
+
+/** What is under logical point (x, y), front-most first. */
+export function hitTest(s: AquariumState, x: number, y: number): Hit | null {
+  const fish = drawnFish(s);
+  for (let i = fish.length - 1; i >= 0; i--) {
+    const box = fishBox(s, fish[i]);
+    if (within(x, y, box.x, box.y, box.sprite.w, box.sprite.h)) return { kind: "fish", fish: fish[i] };
+  }
+  for (const b of s.bubbles) {
+    if (Math.hypot(bubbleX(s, b) - x, b.y - y) <= (b.size === 2 ? 2.5 : 1.5)) {
+      return { kind: "bubble", bubble: b };
+    }
+  }
+  const { crab, shrimp, hermit, castle } = s;
+  if (within(x, y, crab.x, crabY(s), crab.sprite.w, crab.sprite.h)) return { kind: "crab" };
+  if (within(x, y, shrimp.x, shrimpY(s), shrimp.sprite.w, shrimp.sprite.h)) return { kind: "shrimp" };
+  if (hermit.state !== "home" && within(x, y, hermit.x, hermitY(s), hermit.sprite.w, hermit.sprite.h)) {
+    return { kind: "hermit" };
+  }
+  for (const kind of ["clam", "chest"] as const) {
+    const p = s[kind];
+    const sprite = propSprite(p);
+    if (within(x, y, p.x, propY(s, p), sprite.w, sprite.h)) return { kind };
+  }
+  if (within(x, y, castle.x, castle.y, castle.sprite.w, castle.sprite.h, 0)) return { kind: "castle" };
+  return null;
+}
+
+/** Make a fish dart away from (fromX, fromY). */
+function startle(s: AquariumState, f: Fish, fromX: number, fromY: number) {
+  if (f.status !== "in" || f.puff > 0) return;
+  const cx = f.x + f.sprite.w / 2;
+  const cy = f.y + f.sprite.h / 2;
+  f.heading = cx < fromX ? -1 : 1;
+  f.startle = rand(0.6, 1);
+  f.startleVy = clamp((cy - fromY) * 0.8, -6, 6);
+  f.target = null;
+}
+
+/** Startle every fish within radius of (x, y). */
+function scare(s: AquariumState, x: number, y: number, radius: number) {
+  for (const f of s.fish) {
+    if (f.startle > 0) continue;
+    const d = Math.hypot(f.x + f.sprite.w / 2 - x, f.y + f.sprite.h / 2 - y);
+    if (d < radius) startle(s, f, x, y);
+  }
+}
+
+function burst(s: AquariumState, x: number, y: number, count: number, spread = 2) {
+  for (let i = 0; i < count; i++) {
+    s.bubbles.push({
+      x: x + rand(-spread, spread),
+      y: y + rand(-1, 1),
+      vy: rand(10, 18),
+      phase: rand(0, Math.PI * 2),
+      size: Math.random() < 0.4 ? 2 : 1,
+    });
+  }
+}
+
+function openChest(s: AquariumState) {
+  const c = s.chest;
+  c.openTimer = 4;
+  c.autoTimer = rand(30, 60);
+  const cx = c.x + c.open.w / 2;
+  const top = propY(s, c) + 4;
+  for (let i = 0; i < 8; i++) {
+    s.coins.push({ x: cx + rand(-3, 3), y: top, vx: rand(-7, 7), vy: rand(-16, -9), life: rand(2, 3), landed: false });
+  }
+  burst(s, cx, top, 10, 4);
+}
+
+function openClam(s: AquariumState, seconds: number) {
+  const c = s.clam;
+  c.openTimer = seconds;
+  c.autoTimer = rand(20, 40);
+  burst(s, c.x + c.open.w / 2, propY(s, c) + 2, 3, 2);
+}
+
+/** A tap at logical (x, y): poke whatever is there, otherwise drop food. */
+export function interact(s: AquariumState, x: number, y: number) {
+  const hit = hitTest(s, x, y);
+  for (const p of s.plankton) {
+    if (Math.hypot(p.x - x, p.y - y) < 10) p.flash = 1;
+  }
+  if (!hit) {
+    dropFood(s, x, y);
+    return;
+  }
+  switch (hit.kind) {
+    case "fish": {
+      const f = hit.fish;
+      if (f.kind === "puffer" && f.puff <= 0 && f.status === "in") {
+        f.puff = 3.5;
+        f.startle = 0;
+        f.target = null;
+      } else {
+        startle(s, f, x, y);
+      }
+      scare(s, x, y, 18);
+      break;
+    }
+    case "bubble":
+      s.bubbles = s.bubbles.filter((b) => b !== hit.bubble);
+      s.pops.push({ x: bubbleX(s, hit.bubble), y: hit.bubble.y, life: 0.3 });
+      break;
+    case "crab": {
+      const c = s.crab;
+      c.snap = 1.4;
+      c.walking = true;
+      c.dir = c.x + c.sprite.w / 2 < x ? -1 : 1;
+      break;
+    }
+    case "shrimp": {
+      const sh = s.shrimp;
+      sh.dartVx = (sh.x + sh.sprite.w / 2 < x ? -1 : 1) * 45;
+      sh.hopV = 16;
+      sh.target = null;
+      break;
+    }
+    case "hermit":
+      s.hermit.hide = 2.5;
+      break;
+    case "castle": {
+      const h = s.hermit;
+      if (h.state === "home") {
+        h.state = "emerging";
+        h.peeking = false;
+        h.timer = 0.5;
+      }
+      burst(s, s.castle.x + 12, s.castle.y + 4, 6, 3);
+      break;
+    }
+    case "clam":
+      if (s.clam.openTimer > 0) s.clam.openTimer = 0;
+      else openClam(s, 5);
+      break;
+    case "chest":
+      if (s.chest.openTimer > 0) s.chest.openTimer = 0;
+      else openChest(s);
+      break;
+  }
+}
+
+/** Dragging through the water at (x, y), having moved `moved` logical pixels. */
+export function stir(s: AquariumState, x: number, y: number, moved: number) {
+  if (y >= s.sandTop - 1) return;
+  if (Math.random() < Math.min(1, moved / 3)) {
+    s.bubbles.push({ x, y, vy: rand(5, 9), phase: rand(0, Math.PI * 2), size: Math.random() < 0.25 ? 2 : 1 });
+  }
+  scare(s, x, y, 14);
+  for (const p of s.plankton) {
+    if (Math.hypot(p.x - x, p.y - y) < 6) p.flash = 1;
+  }
+}
+
+function updateProps(s: AquariumState, dt: number) {
+  const { chest, clam } = s;
+  if (chest.openTimer > 0) chest.openTimer -= dt;
+  else if ((chest.autoTimer -= dt) <= 0) openChest(s);
+  if (clam.openTimer > 0) clam.openTimer -= dt;
+  else if ((clam.autoTimer -= dt) <= 0) openClam(s, 3);
+
+  for (const c of s.coins) {
+    c.life -= dt;
+    if (c.landed) continue;
+    c.vy += 30 * dt;
+    c.x = clamp(c.x + c.vx * dt, 0, s.W - 1);
+    c.y += c.vy * dt;
+    const ground = surfaceAt(s, c.x) - 1;
+    if (c.vy > 0 && c.y >= ground) {
+      c.y = ground;
+      c.landed = true;
+    }
+  }
+  s.coins = s.coins.filter((c) => c.life > 0);
+  for (const p of s.pops) p.life -= dt;
+  s.pops = s.pops.filter((p) => p.life > 0);
+}
+
 // ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
@@ -922,7 +1212,20 @@ function updateFish(s: AquariumState, f: Fish, dt: number) {
   let tvy = 0;
 
   if (f.target?.eaten) f.target = null;
-  if (free && s.food.length > 0 && Math.random() < dt * (f.target ? 1 : 3)) {
+  if (f.puff > 0) {
+    // Puffed up: drift slowly upwards until it deflates.
+    f.puff -= dt;
+    const ease = Math.min(1, dt * 2);
+    f.vx += (f.heading * f.maxSpeed * 0.15 - f.vx) * ease;
+    f.vy += (-1.5 - f.vy) * ease;
+    f.x += f.vx * dt;
+    if (free) f.x = clamp(f.x, 0, W - w);
+    f.y = clamp(f.y + f.vy * dt, minY, maxY);
+    if (f.puff <= 0) f.depth = f.y;
+    return;
+  }
+
+  if (free && f.startle <= 0 && s.food.length > 0 && Math.random() < dt * (f.target ? 1 : 3)) {
     f.target = nearestFood(s, f.x + w / 2, f.y + h / 2) ?? f.target;
   }
 
@@ -951,7 +1254,14 @@ function updateFish(s: AquariumState, f: Fish, dt: number) {
     if (!f.target) f.heading = f.vx >= 0 ? 1 : -1;
   }
 
-  if (!f.target) {
+  if (f.startle > 0) {
+    // Darting away.
+    f.startle -= dt;
+    tvx = f.heading * f.maxSpeed * 2.5;
+    tvy = f.startleVy;
+    if (free && (f.x <= 0 || f.x >= W - w)) f.heading = flip(f.heading);
+    if (f.startle <= 0) f.depth = f.y;
+  } else if (!f.target) {
     if (free) {
       // Wander: occasionally turn, change speed or pick a new depth.
       if (Math.random() < dt * 0.08) f.heading = flip(f.heading);
@@ -967,7 +1277,7 @@ function updateFish(s: AquariumState, f: Fish, dt: number) {
       Math.sin(s.t * 1.3 + f.phase) * speed * 0.25;
   }
 
-  const ease = Math.min(1, dt * (f.target ? 3 : 2));
+  const ease = Math.min(1, dt * (f.startle > 0 ? 6 : f.target ? 3 : 2));
   f.vx += (tvx - f.vx) * ease;
   f.vy += (tvy - f.vy) * ease;
   f.x += f.vx * dt;
@@ -995,6 +1305,23 @@ function updateFish(s: AquariumState, f: Fish, dt: number) {
 
 function updateCrab(s: AquariumState, dt: number) {
   const c = s.crab;
+  if (c.snap > 0) {
+    // Scuttling away with claws up.
+    c.snap -= dt;
+    c.frame = 2;
+    c.x += c.dir * 18 * dt;
+    const maxX = s.W - c.sprite.w;
+    if (c.x <= 0 || c.x >= maxX) {
+      c.x = clamp(c.x, 0, maxX);
+      c.dir = flip(c.dir);
+    }
+    if (c.snap <= 0) {
+      c.frame = 0;
+      c.walking = false;
+      c.timer = rand(1, 2);
+    }
+    return;
+  }
   c.timer -= dt;
   if (c.timer <= 0) {
     c.walking = !c.walking;
@@ -1011,7 +1338,7 @@ function updateCrab(s: AquariumState, dt: number) {
   c.frameTimer += dt;
   if (c.frameTimer > 0.15) {
     c.frameTimer = 0;
-    c.frame = (c.frame + 1) % c.sprite.right.length;
+    c.frame = (c.frame + 1) % 2;
   }
 }
 
@@ -1096,6 +1423,12 @@ function updateCastleAndHermit(s: AquariumState, dt: number) {
 
   const h = s.hermit;
   const home = hermitHomeX(s);
+  if (h.hide > 0) {
+    h.hide -= dt;
+    h.frame = h.hide > 0 ? 2 : 0;
+    h.walking = false;
+    return;
+  }
   h.timer -= dt;
 
   switch (h.state) {
@@ -1238,6 +1571,7 @@ export function update(s: AquariumState, dt: number) {
   updateCrab(s, dt);
   updateShrimp(s, dt);
   updateCastleAndHermit(s, dt);
+  updateProps(s, dt);
 
   for (const sp of s.spawners) {
     sp.timer -= dt;
@@ -1418,6 +1752,18 @@ function drawNight(ctx: CanvasRenderingContext2D, s: AquariumState, d: number) {
 /** Self-lit things drawn after any night darkening. */
 function drawGlow(ctx: CanvasRenderingContext2D, s: AquariumState, d: number) {
   const { t } = s;
+  if (d > 0.01 && s.clam.openTimer > 0) {
+    // The pearl shines at night.
+    const x = s.clam.x + PEARL.x;
+    const y = propY(s, s.clam) + PEARL.y;
+    ctx.fillStyle = "#f8fafc";
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.25 * d;
+    ctx.fillRect(x - 1, y - 1, 3, 3);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.fillRect(x, y, 1, 1);
+  }
   if (d > 0.01) {
     for (const dec of s.decor) {
       if (!dec.glow) continue;
@@ -1521,6 +1867,7 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
 
   for (const c of s.corals) ctx.drawImage(c.sprite.right[0], c.x, c.y);
   drawDecor(ctx, s);
+  for (const p of [s.chest, s.clam]) ctx.drawImage(propSprite(p).right[0], p.x, propY(s, p));
 
   const castle = s.castle;
   ctx.drawImage(castle.sprite.right[castle.frame], castle.x, castle.y);
@@ -1531,7 +1878,24 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
     ctx.fillRect(Math.round(f.x), Math.round(f.y), 1, 1);
   }
 
+  for (const c of s.coins) {
+    const glint = Math.sin(t * 12 + c.x) > 0.7;
+    ctx.globalAlpha = clamp(c.life, 0, 1);
+    ctx.fillStyle = glint ? "#fef9c3" : "#facc15";
+    ctx.fillRect(Math.round(c.x), Math.round(c.y), 1, 1);
+  }
+  ctx.globalAlpha = 1;
+
   ctx.fillStyle = "#bfe6ff";
+  for (const p of s.pops) {
+    const r = Math.round(1 + (0.3 - p.life) * 8);
+    const x = Math.round(p.x);
+    const y = Math.round(p.y);
+    ctx.fillRect(x - r, y, 1, 1);
+    ctx.fillRect(x + r, y, 1, 1);
+    ctx.fillRect(x, y - r, 1, 1);
+    ctx.fillRect(x, y + r, 1, 1);
+  }
   for (const b of s.bubbles) {
     const x = Math.round(b.x + Math.sin(t * 3 + b.phase) * 0.8);
     const y = Math.round(b.y);
@@ -1547,12 +1911,13 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
   drawHearts(ctx, s);
 
   // Bigger fish behind smaller ones.
-  const visible = s.fish.filter((f) => f.status !== "out");
-  for (const f of [...visible].sort((a, b) => b.sprite.w - a.sprite.w)) {
-    const frames = f.facing === 1 ? f.sprite.right : f.sprite.left;
-    ctx.drawImage(frames[f.frame], Math.round(f.x), Math.round(f.y));
+  const visible = drawnFish(s);
+  for (const f of visible) {
+    const box = fishBox(s, f);
+    const frames = f.facing === 1 ? box.sprite.right : box.sprite.left;
+    ctx.drawImage(frames[f.puff > 0 ? 0 : f.frame], box.x, box.y);
   }
-  drawHats(ctx, s, visible);
+  drawHats(ctx, s, visible.filter((f) => f.puff <= 0));
 
   if (d > 0.01) {
     ctx.globalAlpha = 0.85 * d;
@@ -1573,19 +1938,16 @@ export function draw(ctx: CanvasRenderingContext2D, s: AquariumState) {
   }
 
   const crab = s.crab;
-  const crabY = surfaceAt(s, crab.x + crab.sprite.w / 2) - crab.sprite.h + 2;
-  ctx.drawImage(crab.sprite.right[crab.frame], Math.round(crab.x), Math.round(crabY));
+  ctx.drawImage(crab.sprite.right[crab.frame], Math.round(crab.x), Math.round(crabY(s)));
 
   const sh = s.shrimp;
-  const shrimpY = surfaceAt(s, sh.x + sh.sprite.w / 2) - sh.sprite.h + 1 - sh.hop;
   const shrimpFrames = sh.dir === 1 ? sh.sprite.right : sh.sprite.left;
-  ctx.drawImage(shrimpFrames[sh.frame], Math.round(sh.x), Math.round(shrimpY));
+  ctx.drawImage(shrimpFrames[sh.frame], Math.round(sh.x), Math.round(shrimpY(s)));
 
   const h = s.hermit;
   if (h.state !== "home") {
-    const hy = surfaceAt(s, h.x + h.sprite.w / 2) - h.sprite.h + 1;
     const frames = h.dir === 1 ? h.sprite.right : h.sprite.left;
-    ctx.drawImage(frames[h.frame], Math.round(h.x), Math.round(hy));
+    ctx.drawImage(frames[h.frame], Math.round(h.x), Math.round(hermitY(s)));
   }
 
   drawFlakes(ctx, s);

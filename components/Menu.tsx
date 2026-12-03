@@ -192,7 +192,11 @@ export function Menu() {
 
           <ul className="mt-5 space-y-1.5 text-xs text-[#bfe6ff]/80">
             <li>
-              <Key>Click</Key> feed the fish
+              <Key>Click</Key> feed the fish, or poke fish, crabs, bubbles, the chest, the clam
+              and the castle
+            </li>
+            <li>
+              <Key>Drag</Key> stir the water
             </li>
             <li>
               <Key>M</Key> or swipe up from the bottom to open this menu
